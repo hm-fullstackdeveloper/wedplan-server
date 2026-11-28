@@ -4,14 +4,17 @@ import { getDB } from '../config/db.js';
 import { ObjectId } from 'mongodb';
 const router = express.Router();
 
-// Get all services
+// Get all public services
+// শুধুমাত্র approved ও active service পাবলিক লিস্টিং-এ দেখানো হয়।
 router.get('/', async (req, res) => {
   try {
     const db = getDB();
 
     const servicesCollection = db.collection('services');
 
-    const services = await servicesCollection.find().toArray();
+    const query = { status: 'approved', isActive: true };
+
+    const services = await servicesCollection.find(query).toArray();
 
     res.status(200).send(services);
   } catch (error) {
