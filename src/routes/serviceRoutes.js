@@ -4,6 +4,11 @@ import { getDB } from '../config/db.js';
 import { ObjectId } from 'mongodb';
 const router = express.Router();
 
+// ইউজারের টাইপ করা text সরাসরি regex হিসেবে ব্যবহার না করার জন্য।
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // Get all public services
 // শুধুমাত্র approved ও active service পাবলিক লিস্টিং-এ দেখানো হয়।
 router.get('/', async (req, res) => {
@@ -13,6 +18,17 @@ router.get('/', async (req, res) => {
     const servicesCollection = db.collection('services');
 
     const query = { status: 'approved', isActive: true };
+
+    // ?search= — service name অনুযায়ী খোঁজে (case insensitive)।
+    const search =
+      typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    if (search) {
+      query.serviceName = {
+        $regex: escapeRegExp(search),
+        $options: 'i',
+      };
+    }
 
     const services = await servicesCollection.find(query).toArray();
 
