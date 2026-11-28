@@ -30,6 +30,14 @@ router.get('/', async (req, res) => {
       };
     }
 
+    // ?category= — DB-তে বিদ্যমান category value দিয়ে exact match filter।
+    const category =
+      typeof req.query.category === 'string' ? req.query.category.trim() : '';
+
+    if (category) {
+      query.category = category;
+    }
+
     const services = await servicesCollection.find(query).toArray();
 
     res.status(200).send(services);
