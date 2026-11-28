@@ -84,6 +84,68 @@ function getSort(sortParam) {
 }
 
 
+// Get a single public service by its database id
+router.get('/:id', async (req, res) => {
+  try {
+    const db = getDB();
+
+    const servicesCollection = db.collection('services');
+    const usersCollection = db.collection('user');
+
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: 'Invalid service ID',
+      });
+    }
+
+    // শুধু approved ও active service বিস্তারিত দেখা যায়।
+    const service = await servicesCollection.findOne({
+      _id: new ObjectId(id),
+      status: 'approved',
+      isActive: true,
+    });
+
+    if (!service) {
+      return res.status(404).send({
+        message: 'Service not found',
+      });
+    }
+
+    // Vendor-এর শুধু public তথ্যই পাঠানো হয়। Projection-এর কারণে
+    // password, token বা অন্য কোনো credential কখনো যাবে না।
+    const vendorId = service.vendorId;
+    let vendor = null;
+
+    if (vendorId && ObjectId.isValid(String(vendorId))) {
+      vendor = await usersCollection.findOne(
+        { _id: new ObjectId(String(vendorId)) },
+        {
+          projection: {
+            name: 1,
+            businessName: 1,
+            email: 1,
+            image: 1,
+            _id: 0,
+          },
+        }
+      );
+    }
+
+    res.status(200).send({
+      ...service,
+      vendor,
+    });
+  } catch (error) {
+    res.status(500).send({
+      message: 'Failed to get service',
+      error: error.message,
+    });
+  }
+});
+
+
 // Add a new service
 router.post('/', async (req, res) => {
   try {
