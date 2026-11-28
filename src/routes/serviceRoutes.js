@@ -38,6 +38,19 @@ router.get('/', async (req, res) => {
       query.category = category;
     }
 
+    // ?location= — location-এর মধ্যে substring match (case insensitive)।
+    const location =
+      typeof req.query.location === 'string'
+        ? req.query.location.trim()
+        : '';
+
+    if (location) {
+      query.location = {
+        $regex: escapeRegExp(location),
+        $options: 'i',
+      };
+    }
+
     const services = await servicesCollection.find(query).toArray();
 
     res.status(200).send(services);
