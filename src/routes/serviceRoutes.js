@@ -51,7 +51,10 @@ router.get('/', async (req, res) => {
       };
     }
 
-    const services = await servicesCollection.find(query).toArray();
+    const services = await servicesCollection
+      .find(query)
+      .sort(getSort(req.query.sort))
+      .toArray();
 
     res.status(200).send(services);
   } catch (error) {
@@ -61,6 +64,24 @@ router.get('/', async (req, res) => {
     });
   }
 });
+
+/**
+ * ?sort=price_asc | price_desc | newest
+ * অচেনা বা খালি মান হলে নতুন আগে দেখানো হয় (default)।
+ */
+function getSort(sortParam) {
+  const value = typeof sortParam === 'string' ? sortParam.trim() : '';
+
+  if (value === 'price_asc') {
+    return { price: 1 };
+  }
+
+  if (value === 'price_desc') {
+    return { price: -1 };
+  }
+
+  return { createdAt: -1 };
+}
 
 
 // Add a new service
