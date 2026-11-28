@@ -2,12 +2,108 @@
 import express from 'express';
 import { getDB } from '../config/db.js';
 import { ObjectId } from 'mongodb';
+import {
+  requireAuth,
+  requireRole,
+  premiumActive,
+  countManagedServices,
+  countActiveServices,
+} from '../middleware/auth.js';
+import {
+  attachPublicVendors,
+  badRequest,
+  forbidden,
+  notFound,
+  ok,
+  serverError,
+} from '../lib/http.js';
+
 const router = express.Router();
 
 // ইউজারের টাইপ করা text সরাসরি regex হিসেবে ব্যবহার না করার জন্য।
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+/**
+ * ?sort=price_asc | price_desc | newest
+ * অচেনা বা খালি মান হলে নতুন আগে দেখানো হয় (default)।
+ */
+function getSort(sortParam) {
+  const value = typeof sortParam === 'string' ? sortParam.trim() : '';
+
+  if (value === 'price_asc') {
+    return { price: 1 };
+  }
+
+  if (value === 'price_desc') {
+    return { price: -1 };
+  }
+
+  return { createdAt: -1 };
+}
+
+/**
+ * Service list-এর জন্য vendor-এর public তথ্য — attachPublicVendors ব্যবহার হয়
+ * (একটাই implementation, admin route-ও এটাই ব্যবহার করে)।
+ */
+function joinVendors(services) {
+  return attachPublicVendors(getDB(), services);
+}
+
+function sanitizeImages(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((item) => typeof item === 'string' && !!item)
+    .slice(0, 8);
+}
+
+/**
+ * Vendor-এর নিজের service list — শুধু signed-in vendor।
+ * identity session থেকে আসে, তাই query param দিয়ে অন্যের service দেখা যাবে না।
+ */
+router.get('/mine', requireAuth, requireRole('vendor'), async (req, res) => {
+  try {
+    const services = await getDB()
+      .collection('services')
+      .find({ vendorId: new ObjectId(String(req.user._id)) })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send(await joinVendors(services));
+  } catch (error) {
+    serverError(res, error);
+  }
+});
+
+
+/**
+ * Public listing-এর category dropdown — DB-তে বিদ্যমান approved+active
+ * category গুলোই ফেরত হয়, নতুন কোনো category তৈরি হয় না।
+ */
+router.get('/categories', async (req, res) => {
+  try {
+    const categories = await getDB()
+      .collection('services')
+      .distinct('category', { status: 'approved', isActive: true });
+
+    const values = Array.isArray(categories) ? categories : [];
+
+    res.status(200).send(
+      values
+        .filter((value) => typeof value === 'string' && value.trim())
+        .map((value) => value.trim())
+        .filter((value, index, list) => list.indexOf(value) === index)
+        .sort((a, b) => a.localeCompare(b)),
+    );
+  } catch (error) {
+    serverError(res, error);
+  }
+});
+
 
 // Get all public services
 // শুধুমাত্র approved ও active service পাবলিক লিস্টিং-এ দেখানো হয়।
@@ -56,32 +152,11 @@ router.get('/', async (req, res) => {
       .sort(getSort(req.query.sort))
       .toArray();
 
-    res.status(200).send(services);
+    res.status(200).send(await joinVendors(services));
   } catch (error) {
-    res.status(500).send({
-      message: 'Failed to get services',
-      error: error.message,
-    });
+    serverError(res, error);
   }
 });
-
-/**
- * ?sort=price_asc | price_desc | newest
- * অচেনা বা খালি মান হলে নতুন আগে দেখানো হয় (default)।
- */
-function getSort(sortParam) {
-  const value = typeof sortParam === 'string' ? sortParam.trim() : '';
-
-  if (value === 'price_asc') {
-    return { price: 1 };
-  }
-
-  if (value === 'price_desc') {
-    return { price: -1 };
-  }
-
-  return { createdAt: -1 };
-}
 
 
 // Get a single public service by its database id
@@ -95,9 +170,7 @@ router.get('/:id', async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        message: 'Invalid service ID',
-      });
+      return badRequest(res, 'Invalid service ID');
     }
 
     // শুধু approved ও active service বিস্তারিত দেখা যায়।
@@ -108,9 +181,7 @@ router.get('/:id', async (req, res) => {
     });
 
     if (!service) {
-      return res.status(404).send({
-        message: 'Service not found',
-      });
+      return notFound(res, 'Service not found');
     }
 
     // Vendor-এর শুধু public তথ্যই পাঠানো হয়। Projection-এর কারণে
@@ -138,115 +209,337 @@ router.get('/:id', async (req, res) => {
       vendor,
     });
   } catch (error) {
-    res.status(500).send({
-      message: 'Failed to get service',
-      error: error.message,
-    });
+    serverError(res, error);
   }
 });
 
 
-// Add a new service
-router.post('/', async (req, res) => {
-  try {
-    const db = getDB();
+/**
+ * Add a new service — শুধুমাত্র signed-in vendor।
+ *
+ * vendorId / status / isActive কখনো body থেকে নেওয়া হয় না:
+ * vendorId আসে verified session থেকে, status সবসময় 'pending'
+ * (admin approval ছাড়া কেউ public দেখতে পারবে না)।
+ */
+router.post(
+  '/',
+  requireAuth,
+  requireRole('vendor'),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const servicesCollection = db.collection('services');
 
-    const servicesCollection = db.collection('services');
+      const vendorId = new ObjectId(String(req.user._id));
 
-    const serviceData = req.body;
+      const body = req.body;
 
-    const result = await servicesCollection.insertOne(serviceData);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return badRequest(res, 'Invalid request body.');
+      }
 
-    res.status(201).send({
-      success: true,
-      message: 'Service added successfully!',
-      insertedId: result.insertedId,
-    });
-  } catch (error) {
-    res.status(500).send({
-      message: 'Failed to add service',
-      error: error.message,
-    });
-  }
-});
+      const serviceName = String(body.serviceName ?? '').trim();
+      const category = String(body.category ?? '').trim();
+      const description = String(body.description ?? '').trim();
+      const location = String(body.location ?? '').trim();
+      const price = Number(body.price);
+      const images = sanitizeImages(body.images);
 
+      if (serviceName.length < 3) {
+        return badRequest(res, 'Service name must be at least 3 characters.');
+      }
 
-// Update a service
-router.patch('/:id', async (req, res) => {
-  try {
-    const db = getDB();
-    const servicesCollection = db.collection('services');
+      if (!category) {
+        return badRequest(res, 'Service category is required.');
+      }
 
-    const id = req.params.id;
+      if (description.length < 20) {
+        return badRequest(res, 'Description must be at least 20 characters.');
+      }
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        message: 'Invalid service ID',
+      if (!Number.isFinite(price) || price <= 0) {
+        return badRequest(res, 'Price must be greater than 0.');
+      }
+
+      if (!location) {
+        return badRequest(res, 'Location is required.');
+      }
+
+      const vendor = await db.collection('user').findOne({ _id: vendorId });
+
+      if (!vendor) {
+        return forbidden(res, 'Vendor account not found.');
+      }
+
+      // Free plan limit — Premium হলে unlimited।
+      if (!premiumActive(vendor)) {
+        const managed = await countManagedServices(vendorId);
+
+        if (managed >= 3) {
+          return forbidden(
+            res,
+            'Free plan allows a maximum of 3 services. Upgrade to Premium to add more.',
+          );
+        }
+      }
+
+      const now = new Date();
+
+      const result = await servicesCollection.insertOne({
+        vendorId,
+        serviceName,
+        category,
+        description,
+        price,
+        location,
+        images,
+        // সার্ভার-নিয়ন্ত্রিত field — client এগুলো বদলাতে পারবে না।
+        status: 'pending',
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
       });
+
+      return ok(
+        res,
+        {
+          id: String(result.insertedId),
+          message: 'Service submitted for admin approval. It is not public until approved.',
+        },
+        201,
+      );
+    } catch (error) {
+      serverError(res, error);
     }
+  },
+);
 
-    const updatedData = req.body;
 
-    delete updatedData._id;
+/**
+ * Update a service
+ * - Vendor → শুধু নিজের service, শুধু content + availability
+ * - Admin  → approval status + availability
+ */
+router.patch(
+  '/:id',
+  requireAuth,
+  requireRole('vendor', 'admin'),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const servicesCollection = db.collection('services');
 
-    const result = await servicesCollection.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: updatedData }
-    );
+      const id = req.params.id;
 
-    if (result.matchedCount === 0) {
-      return res.status(404).send({
-        message: 'Service not found',
-      });
+      if (!ObjectId.isValid(id)) {
+        return badRequest(res, 'Invalid service ID');
+      }
+
+      const serviceId = new ObjectId(id);
+      const user = req.user;
+
+      const body = req.body;
+
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return badRequest(res, 'Invalid request body.');
+      }
+
+      const now = new Date();
+
+      // ── Vendor path ──────────────────────────────────────────────
+      if (user.role === 'vendor') {
+        const vendorId = new ObjectId(String(user._id));
+
+        // Ownership — অন্য vendor-এর service ছোঁয়া যাবে না।
+        const service = await servicesCollection.findOne({
+          _id: serviceId,
+          vendorId,
+        });
+
+        if (!service) {
+          return notFound(res, 'Service not found.');
+        }
+
+        if (body.status !== undefined) {
+          return forbidden(res, 'Only an admin can change approval status.');
+        }
+
+        const update = { updatedAt: now };
+
+        if (body.serviceName !== undefined) {
+          const value = String(body.serviceName).trim();
+          if (value.length < 3) {
+            return badRequest(res, 'Service name must be at least 3 characters.');
+          }
+          update.serviceName = value;
+        }
+
+        if (body.category !== undefined) {
+          const value = String(body.category).trim();
+          if (!value) {
+            return badRequest(res, 'Service category is required.');
+          }
+          update.category = value;
+        }
+
+        if (body.description !== undefined) {
+          const value = String(body.description).trim();
+          if (value.length < 20) {
+            return badRequest(res, 'Description must be at least 20 characters.');
+          }
+          update.description = value;
+        }
+
+        if (body.price !== undefined) {
+          const price = Number(body.price);
+          if (!Number.isFinite(price) || price <= 0) {
+            return badRequest(res, 'Price must be greater than 0.');
+          }
+          update.price = price;
+        }
+
+        if (body.location !== undefined) {
+          const value = String(body.location).trim();
+          if (!value) {
+            return badRequest(res, 'Location is required.');
+          }
+          update.location = value;
+        }
+
+        if (body.images !== undefined) {
+          if (!Array.isArray(body.images)) {
+            return badRequest(res, 'Images must be an array.');
+          }
+          update.images = sanitizeImages(body.images);
+        }
+
+        if (body.isActive !== undefined) {
+          const nextActive = Boolean(body.isActive);
+
+          if (nextActive && !premiumActive(user)) {
+            const activeCount = await countActiveServices(vendorId, serviceId);
+
+            if (activeCount >= 3) {
+              return forbidden(
+                res,
+                'Free plan allows a maximum of 3 active services. Upgrade to Premium.',
+              );
+            }
+          }
+
+          update.isActive = nextActive;
+        }
+
+        await servicesCollection.updateOne(
+          { _id: serviceId, vendorId },
+          { $set: update },
+        );
+
+        return ok(res, { message: 'Service updated successfully.' });
+      }
+
+      // ── Admin path ───────────────────────────────────────────────
+      const service = await servicesCollection.findOne({ _id: serviceId });
+
+      if (!service) {
+        return notFound(res, 'Service not found.');
+      }
+
+      const update = { updatedAt: now };
+
+      if (body.status !== undefined) {
+        const nextStatus = String(body.status);
+
+        if (!['approved', 'rejected', 'pending'].includes(nextStatus)) {
+          return badRequest(res, 'Status must be approved, rejected or pending.');
+        }
+
+        if (nextStatus === 'approved') {
+          const vendorOid = (() => {
+            const value = String(service.vendorId ?? '');
+            return ObjectId.isValid(value) ? new ObjectId(value) : null;
+          })();
+
+          if (vendorOid) {
+            const vendor = await db.collection('user').findOne({ _id: vendorOid });
+
+            if (!premiumActive(vendor)) {
+              const activeCount = await countActiveServices(vendorOid, serviceId);
+
+              if (activeCount >= 3) {
+                return forbidden(
+                  res,
+                  'This vendor is on the Free plan and already has 3 active services.',
+                );
+              }
+            }
+          }
+        }
+
+        update.status = nextStatus;
+        update.reviewedAt = now;
+        update.reviewedBy = new ObjectId(String(user._id));
+      }
+
+      if (body.isActive !== undefined) {
+        update.isActive = Boolean(body.isActive);
+      }
+
+      await servicesCollection.updateOne(
+        { _id: serviceId },
+        { $set: update },
+      );
+
+      return ok(res, { message: 'Service updated successfully.' });
+    } catch (error) {
+      serverError(res, error);
     }
-
-    res.status(200).send({
-      success: true,
-      message: 'Service updated successfully!',
-    });
-  } catch (error) {
-    res.status(500).send({
-      message: 'Failed to update service',
-      error: error.message,
-    });
-  }
-});
+  },
+);
 
 
-router.delete('/:id', async (req, res) => {
-  try {
-    const db = getDB();
-    const servicesCollection = db.collection('services');
+/**
+ * Delete a service
+ * - Vendor → শুধু নিজের service
+ * - Admin  → যেকোনো service
+ */
+router.delete(
+  '/:id',
+  requireAuth,
+  requireRole('vendor', 'admin'),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const servicesCollection = db.collection('services');
 
-    const id = req.params.id;
+      const id = req.params.id;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        message: 'Invalid service ID',
-      });
+      if (!ObjectId.isValid(id)) {
+        return badRequest(res, 'Invalid service ID');
+      }
+
+      const serviceId = new ObjectId(id);
+      const user = req.user;
+
+      const filter = { _id: serviceId };
+
+      // Vendor নিজের service-র বাইরে কিছু মুছতে পারবে না।
+      if (user.role === 'vendor') {
+        filter.vendorId = new ObjectId(String(user._id));
+      }
+
+      const result = await servicesCollection.deleteOne(filter);
+
+      if (result.deletedCount === 0) {
+        return notFound(res, 'Service not found.');
+      }
+
+      return ok(res, { message: 'Service deleted successfully.' });
+    } catch (error) {
+      serverError(res, error);
     }
-
-    const result = await servicesCollection.deleteOne({
-      _id: new ObjectId(id),
-    });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({
-        message: 'Service not found',
-      });
-    }
-
-    res.status(200).send({
-      success: true,
-      message: 'Service deleted successfully!',
-    });
-  } catch (error) {
-    res.status(500).send({
-      message: 'Failed to delete service',
-      error: error.message,
-    });
-  }
-});
+  },
+);
 
 
 export default router;

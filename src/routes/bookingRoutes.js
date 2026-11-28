@@ -2,128 +2,160 @@
 import express from 'express';
 import { ObjectId } from 'mongodb';
 import { getDB } from '../config/db.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import {
+  badRequest,
+  conflict,
+  forbidden,
+  notFound,
+  ok,
+  serverError,
+} from '../lib/http.js';
 
 const router = express.Router();
 
-// Create a new booking
-router.post('/', async (req, res) => {
+/**
+ * Create a new booking — শুধুমাত্র signed-in customer।
+ *
+ * customerId কখনো body থেকে নেওয়া হয় না, এসেছে verified session থেকে —
+ * তাই কেউ অন্যের নামে booking বানাতে পারবে না।
+ */
+router.post('/', requireAuth, requireRole('customer'), async (req, res) => {
   try {
     const db = getDB();
 
     const bookingsCollection = db.collection('bookings');
     const servicesCollection = db.collection('services');
 
-    const { serviceId, customerId, eventDate, eventLocation, message } = req.body;
+    const customerId = new ObjectId(String(req.user._id));
+    const body = req.body;
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return badRequest(res, 'Invalid request body.');
+    }
+
+    const { serviceId, eventDate, eventLocation, message } = body;
 
     // Check required fields
-    if (!serviceId || !customerId || !eventDate || !eventLocation) {
-      return res.status(400).send({
-        message: 'Please provide all required fields',
-      });
+    if (!serviceId || !eventDate || !eventLocation) {
+      return badRequest(res, 'Please provide all required fields');
     }
 
     // Validate IDs
-    if (!ObjectId.isValid(serviceId) || !ObjectId.isValid(customerId)) {
-      return res.status(400).send({
-        message: 'Invalid service or customer ID',
-      });
+    if (!ObjectId.isValid(String(serviceId))) {
+      return badRequest(res, 'Invalid service ID');
     }
 
     // Find the service
     const service = await servicesCollection.findOne({
-      _id: new ObjectId(serviceId),
+      _id: new ObjectId(String(serviceId)),
       status: 'approved',
       isActive: true,
     });
 
     if (!service) {
-      return res.status(404).send({
-        message: 'Service not found or not available',
-      });
+      return notFound(res, 'Service not found or not available');
     }
 
     // Prevent vendor from booking own service
-    if (service.vendorId.toString() === customerId) {
-      return res.status(403).send({
-        message: 'Vendor cannot book own service',
-      });
+    if (String(service.vendorId) === String(customerId)) {
+      return forbidden(res, 'You cannot book your own service.');
     }
 
-    // Check existing booking
+    // Duplicate booking prevention
     const existingBooking = await bookingsCollection.findOne({
-      serviceId: new ObjectId(serviceId),
-      customerId: new ObjectId(customerId),
-      eventDate,
+      serviceId: new ObjectId(String(serviceId)),
+      customerId,
+      eventDate: typeof eventDate === 'string' ? eventDate : String(eventDate),
       status: { $in: ['pending', 'accepted'] },
     });
 
     if (existingBooking) {
-      return res.status(409).send({
-        message: 'You already have an active booking for this date',
-      });
+      return conflict(
+        res,
+        'You already have an active booking for this service on this date.',
+      );
     }
 
+    const now = new Date();
+
     const bookingData = {
-      serviceId: new ObjectId(serviceId),
+      serviceId: new ObjectId(String(serviceId)),
       vendorId: service.vendorId,
-      customerId: new ObjectId(customerId),
-      eventDate,
-      eventLocation,
-      message: message || '',
+      customerId,
+      eventDate: typeof eventDate === 'string' ? eventDate : String(eventDate),
+      eventLocation:
+        typeof eventLocation === 'string' ? eventLocation : String(eventLocation),
+      message: message ? String(message).slice(0, 1000) : '',
       status: 'pending',
-      createdAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     const result = await bookingsCollection.insertOne(bookingData);
 
-    res.status(201).send({
-      success: true,
-      message: 'Booking created successfully!',
-      insertedId: result.insertedId,
-    });
-
+    return ok(
+      res,
+      {
+        id: String(result.insertedId),
+        message: 'Booking request sent to the vendor.',
+      },
+      201,
+    );
   } catch (error) {
-    res.status(500).send({
-      message: 'Failed to create booking',
-      error: error.message,
-    });
+    serverError(res, error);
   }
 });
 
 
-
-
-// Get bookings by customer or vendor
-router.get('/', async (req, res) => {
+/**
+ * Get bookings — identity সবসময় session থেকে আসে।
+ * - Customer → শুধু নিজের bookings
+ * - Vendor   → শুধু নিজের services-এর bookings
+ * - Admin    → সব (ঐচ্ছিক filter চালানো যায়)
+ *
+ * অন্য কেউ অন্যের id দিলে 403 — query কখনো trusted হয় না।
+ */
+router.get('/', requireAuth, async (req, res) => {
   try {
     const db = getDB();
     const bookingsCollection = db.collection('bookings');
 
-    const { customerId, vendorId } = req.query;
-
-    if (!customerId && !vendorId) {
-      return res.status(400).send({
-        message: 'Please provide customerId or vendorId',
-      });
-    }
-
-    if (
-      (customerId && !ObjectId.isValid(customerId)) ||
-      (vendorId && !ObjectId.isValid(vendorId))
-    ) {
-      return res.status(400).send({
-        message: 'Invalid user ID',
-      });
-    }
-
+    const user = req.user;
     const query = {};
 
-    if (customerId) {
-      query.customerId = new ObjectId(customerId);
-    }
+    const requestedCustomerId =
+      typeof req.query.customerId === 'string' ? req.query.customerId.trim() : '';
+    const requestedVendorId =
+      typeof req.query.vendorId === 'string' ? req.query.vendorId.trim() : '';
 
-    if (vendorId) {
-      query.vendorId = new ObjectId(vendorId);
+    if (user.role === 'customer') {
+      if (requestedCustomerId && requestedCustomerId !== String(user._id)) {
+        return forbidden(res, 'You can only view your own bookings.');
+      }
+
+      query.customerId = new ObjectId(String(user._id));
+    } else if (user.role === 'vendor') {
+      if (requestedVendorId && requestedVendorId !== String(user._id)) {
+        return forbidden(res, 'You can only view bookings for your own services.');
+      }
+
+      query.vendorId = new ObjectId(String(user._id));
+    } else {
+      // Admin — নিজের request-এ দেওয়া filter ব্যবহার করা হয়।
+      if (requestedCustomerId) {
+        if (!ObjectId.isValid(requestedCustomerId)) {
+          return badRequest(res, 'Invalid customer ID');
+        }
+        query.customerId = new ObjectId(requestedCustomerId);
+      }
+
+      if (requestedVendorId) {
+        if (!ObjectId.isValid(requestedVendorId)) {
+          return badRequest(res, 'Invalid vendor ID');
+        }
+        query.vendorId = new ObjectId(requestedVendorId);
+      }
     }
 
     const bookings = await bookingsCollection
@@ -133,124 +165,123 @@ router.get('/', async (req, res) => {
 
     res.status(200).send(bookings);
   } catch (error) {
-    res.status(500).send({
-      message: 'Failed to get bookings',
-      error: error.message,
-    });
+    serverError(res, error);
   }
 });
 
 
+/**
+ * Booking status update — actor কখনো body থেকে আসে না।
+ * - Customer → শুধু নিজের pending booking cancel
+ * - Vendor   → শুধু নিজের service-এর pending booking accept/reject
+ * - Admin    → কোনো status change করতে পারবে না (assignment অনুযায়ী
+ *              status পরিবর্তন কেবল দুই পক্ষের মধ্যে)
+ */
+router.patch(
+  '/:id',
+  requireAuth,
+  requireRole('customer', 'vendor'),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const bookingsCollection = db.collection('bookings');
 
+      const { id } = req.params;
+      const user = req.user;
 
-router.patch('/:id', async (req, res) => {
-  try {
-    const db = getDB();
-    const bookingsCollection = db.collection('bookings');
-
-    const { id } = req.params;
-    const { status, actorId, actorRole } = req.body;
-
-    // Validate booking ID
-    if (!ObjectId.isValid(id) || !ObjectId.isValid(actorId)) {
-      return res.status(400).send({
-        message: 'Invalid booking or user ID',
-      });
-    }
-
-    // Validate status
-    const allowedStatuses = ['accepted', 'rejected', 'cancelled'];
-
-    if (!allowedStatuses.includes(status)) {
-      return res.status(400).send({
-        message: 'Invalid booking status',
-      });
-    }
-
-    // Find booking
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!booking) {
-      return res.status(404).send({
-        message: 'Booking not found',
-      });
-    }
-
-    // Only pending bookings can be updated
-    if (booking.status !== 'pending') {
-      return res.status(400).send({
-        message: 'Only pending bookings can be updated',
-      });
-    }
-
-    // Check vendor permission
-    if (actorRole === 'vendor') {
-      if (booking.vendorId.toString() !== actorId) {
-        return res.status(403).send({
-          message: 'You cannot update this booking',
-        });
+      if (!ObjectId.isValid(id)) {
+        return badRequest(res, 'Invalid booking ID');
       }
 
-      if (!['accepted', 'rejected'].includes(status)) {
-        return res.status(400).send({
-          message: 'Vendor can only accept or reject bookings',
-        });
-      }
-    }
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? req.body
+          : {};
 
-    // Check customer permission
-    else if (actorRole === 'customer') {
-      if (booking.customerId.toString() !== actorId) {
-        return res.status(403).send({
-          message: 'You cannot update this booking',
-        });
+      // Client `action` পাঠায়; পুরনো `status` payload-ও চলবে।
+      let action = typeof body.action === 'string' ? body.action : '';
+
+      if (!action && typeof body.status === 'string') {
+        action =
+          body.status === 'accepted'
+            ? 'accept'
+            : body.status === 'rejected'
+              ? 'reject'
+              : body.status === 'cancelled'
+                ? 'cancel'
+                : '';
       }
 
-      if (status !== 'cancelled') {
-        return res.status(400).send({
-          message: 'Customer can only cancel bookings',
-        });
-      }
-    } else {
-      return res.status(403).send({
-        message: 'Invalid user role',
-      });
-    }
-
-    const result = await bookingsCollection.updateOne(
-      {
+      const booking = await bookingsCollection.findOne({
         _id: new ObjectId(id),
-        status: 'pending',
-      },
-      {
-        $set: {
-          status,
-          updatedAt: new Date(),
-        },
-      }
-    );
-
-    if (result.modifiedCount === 0) {
-      return res.status(409).send({
-        message: 'Booking status was already changed',
       });
+
+      if (!booking) {
+        return notFound(res, 'Booking not found');
+      }
+
+      const now = new Date();
+
+      // ── Customer: শুধু নিজের booking cancel ───────────────────────
+      if (user.role === 'customer') {
+        if (action !== 'cancel') {
+          return forbidden(res, 'Customers can only cancel their own bookings.');
+        }
+
+        const customerId = new ObjectId(String(user._id));
+
+        if (booking.customerId.toString() !== String(customerId)) {
+          return notFound(res, 'Booking not found');
+        }
+
+        if (booking.status !== 'pending') {
+          return conflict(res, 'Only pending bookings can be cancelled.');
+        }
+
+        const result = await bookingsCollection.updateOne(
+          { _id: new ObjectId(id), customerId, status: 'pending' },
+          { $set: { status: 'cancelled', updatedAt: now } },
+        );
+
+        if (result.modifiedCount === 0) {
+          return conflict(res, 'Booking status was already changed.');
+        }
+
+        return ok(res, { message: 'Booking cancelled.' });
+      }
+
+      // ── Vendor: শুধু নিজের service-এর booking accept/reject ────────
+      if (action !== 'accept' && action !== 'reject') {
+        return forbidden(res, 'Vendors can only accept or reject bookings.');
+      }
+
+      const vendorId = new ObjectId(String(user._id));
+
+      if (booking.vendorId.toString() !== String(vendorId)) {
+        return notFound(res, 'Booking not found');
+      }
+
+      if (booking.status !== 'pending') {
+        return conflict(res, 'Only pending bookings can be accepted or rejected.');
+      }
+
+      const nextStatus = action === 'accept' ? 'accepted' : 'rejected';
+
+      const result = await bookingsCollection.updateOne(
+        { _id: new ObjectId(id), vendorId, status: 'pending' },
+        { $set: { status: nextStatus, updatedAt: now } },
+      );
+
+      if (result.modifiedCount === 0) {
+        return conflict(res, 'Booking status was already changed.');
+      }
+
+      return ok(res, { message: `Booking ${nextStatus}.` });
+    } catch (error) {
+      serverError(res, error);
     }
-
-    res.status(200).send({
-      success: true,
-      message: `Booking ${status} successfully!`,
-    });
-
-  } catch (error) {
-    res.status(500).send({
-      message: 'Failed to update booking',
-      error: error.message,
-    });
-  }
-});
-
+  },
+);
 
 
 export default router;
