@@ -82,7 +82,9 @@ function readSessionToken(req) {
 
   for (const name of SESSION_COOKIE_NAMES) {
     if (cookies[name]) {
-      return cookies[name];
+      // Better Auth cookie-এর মান `<token>.<signature>` — DB-তে শুধু token
+      // থাকে, তাই signature অংশ বাদ দিতে হয়। Bearer header-এ এটা প্রযোজ্য নয়।
+      return cookies[name].split('.')[0];
     }
   }
 

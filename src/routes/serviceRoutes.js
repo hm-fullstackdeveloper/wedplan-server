@@ -28,9 +28,14 @@ function escapeRegExp(value) {
 /**
  * ?sort=price_asc | price_desc | newest
  * অচেনা বা খালি মান হলে নতুন আগে দেখানো হয় (default)।
+ * Client `price-asc` আর Express `price_asc` — দুটো spelling দুই জায়গায়
+ * চলে, তাই এখানেই একসাথে normalize করা হয় (একই rule, দুই রকম নাম)।
  */
 function getSort(sortParam) {
-  const value = typeof sortParam === 'string' ? sortParam.trim() : '';
+  const value =
+    typeof sortParam === 'string'
+      ? sortParam.trim().replace(/-/g, '_')
+      : '';
 
   if (value === 'price_asc') {
     return { price: 1 };
@@ -41,6 +46,20 @@ function getSort(sortParam) {
   }
 
   return { createdAt: -1 };
+}
+
+/**
+ * ?limit= — শুধু public list-এ (homepage "latest 6" এর জন্য)।
+ * Valid positive integer না হলে limit প্রযোজ্য নয়।
+ */
+function getLimit(limitParam) {
+  const value = Number(limitParam);
+
+  if (!Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+
+  return Math.floor(value);
 }
 
 /**
@@ -78,6 +97,41 @@ router.get('/mine', requireAuth, requireRole('vendor'), async (req, res) => {
     serverError(res, error);
   }
 });
+
+
+/**
+ * Vendor-এর নিজের একটি service (edit page-র জন্য) — যেকোনো status চলবে,
+ * কিন্তু শুধু নিজের। Session থেকে vendorId আসে, query/body থেকে নয়।
+ */
+router.get(
+  '/mine/:id',
+  requireAuth,
+  requireRole('vendor'),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return badRequest(res, 'Invalid service ID');
+      }
+
+      const service = await getDB()
+        .collection('services')
+        .findOne({
+          _id: new ObjectId(id),
+          vendorId: new ObjectId(String(req.user._id)),
+        });
+
+      if (!service) {
+        return notFound(res, 'Service not found.');
+      }
+
+      res.status(200).send((await joinVendors([service]))[0]);
+    } catch (error) {
+      serverError(res, error);
+    }
+  },
+);
 
 
 /**
@@ -147,10 +201,15 @@ router.get('/', async (req, res) => {
       };
     }
 
-    const services = await servicesCollection
-      .find(query)
-      .sort(getSort(req.query.sort))
-      .toArray();
+    let cursor = servicesCollection.find(query).sort(getSort(req.query.sort));
+
+    const limit = getLimit(req.query.limit);
+
+    if (limit !== null) {
+      cursor = cursor.limit(limit);
+    }
+
+    const services = await cursor.toArray();
 
     res.status(200).send(await joinVendors(services));
   } catch (error) {

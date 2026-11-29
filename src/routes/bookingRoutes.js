@@ -3,6 +3,7 @@ import express from 'express';
 import { ObjectId } from 'mongodb';
 import { getDB } from '../config/db.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { countBookingsByStatus } from '../lib/stats.js';
 import {
   badRequest,
   conflict,
@@ -13,6 +14,77 @@ import {
 } from '../lib/http.js';
 
 const router = express.Router();
+
+/**
+ * Booking list-এ সম্পর্কিত service/vendor/customer-এর নিরাপদ তথ্য জোড়া লাগানো।
+ *
+ * Client table-এ প্রতিটি booking-এর সঙ্গে service-এর নাম/ছবি/দাম ও
+ * উভয় পক্ষের নাম দেখায় — join এখানে হয় (এক query), projection থাকায়
+ * password/token কখনো response-এ যায় না।
+ */
+async function attachBookingRefs(db, bookings) {
+  if (!Array.isArray(bookings) || bookings.length === 0) {
+    return [];
+  }
+
+  const serviceIds = [];
+  const userIds = [];
+  const seenServices = new Set();
+  const seenUsers = new Set();
+
+  for (const booking of bookings) {
+    const serviceId = String(booking?.serviceId ?? '');
+
+    if (ObjectId.isValid(serviceId) && !seenServices.has(serviceId)) {
+      seenServices.add(serviceId);
+      serviceIds.push(new ObjectId(serviceId));
+    }
+
+    for (const raw of [booking?.vendorId, booking?.customerId]) {
+      const id = String(raw ?? '');
+
+      if (ObjectId.isValid(id) && !seenUsers.has(id)) {
+        seenUsers.add(id);
+        userIds.push(new ObjectId(id));
+      }
+    }
+  }
+
+  const [services, users] = await Promise.all([
+    serviceIds.length
+      ? db
+          .collection('services')
+          .find({ _id: { $in: serviceIds } })
+          .project({
+            serviceName: 1,
+            images: 1,
+            price: 1,
+            category: 1,
+            _id: 1,
+          })
+          .toArray()
+      : Promise.resolve([]),
+    userIds.length
+      ? db
+          .collection('user')
+          .find({ _id: { $in: userIds } })
+          .project({ name: 1, businessName: 1, email: 1, _id: 1 })
+          .toArray()
+      : Promise.resolve([]),
+  ]);
+
+  const serviceMap = new Map(
+    services.map((service) => [String(service._id), service]),
+  );
+  const userMap = new Map(users.map((user) => [String(user._id), user]));
+
+  return bookings.map((booking) => ({
+    ...booking,
+    service: serviceMap.get(String(booking?.serviceId ?? '')) ?? null,
+    vendor: userMap.get(String(booking?.vendorId ?? '')) ?? null,
+    customer: userMap.get(String(booking?.customerId ?? '')) ?? null,
+  }));
+}
 
 /**
  * Create a new booking — শুধুমাত্র signed-in customer।
@@ -163,7 +235,29 @@ router.get('/', requireAuth, async (req, res) => {
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.status(200).send(bookings);
+    res.status(200).send(await attachBookingRefs(db, bookings));
+  } catch (error) {
+    serverError(res, error);
+  }
+});
+
+
+/**
+ * Booking counts — identity আবারও session থেকে, ঠিক GET / এর মতোই scope।
+ * Dashboard-এর pending/accepted/accepted stat card এটা ব্যবহার করে।
+ */
+router.get('/counts', requireAuth, async (req, res) => {
+  try {
+    const user = req.user;
+    const match = {};
+
+    if (user.role === 'customer') {
+      match.customerId = new ObjectId(String(user._id));
+    } else if (user.role === 'vendor') {
+      match.vendorId = new ObjectId(String(user._id));
+    }
+
+    res.status(200).send(await countBookingsByStatus(match));
   } catch (error) {
     serverError(res, error);
   }

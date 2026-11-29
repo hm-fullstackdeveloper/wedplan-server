@@ -5,6 +5,7 @@ import serviceRoutes from './routes/serviceRoutes.js';
 import { connectDB } from './config/db.js';
 import bookingRoutes from './routes/bookingRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import vendorRoutes from './routes/vendorRoutes.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -53,6 +54,7 @@ app.use(express.json());
 app.use('/services', serviceRoutes);
 app.use('/bookings', bookingRoutes);
 app.use('/admin', adminRoutes);
+app.use('/vendor', vendorRoutes);
 
 
 
