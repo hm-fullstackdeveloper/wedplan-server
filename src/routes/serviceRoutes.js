@@ -541,7 +541,36 @@ router.patch(
       }
 
       if (body.isActive !== undefined) {
-        update.isActive = Boolean(body.isActive);
+        const nextActive = Boolean(body.isActive);
+
+        // Free plan limit — approve পথের মতোই নিয়ম: admin-ও free vendor-এর
+        // ৩টির বেশি active service করতে পারবে না (vendor নিজে তো পারেই না)।
+        const effectiveStatus =
+          update.status !== undefined ? update.status : service.status;
+
+        if (nextActive && effectiveStatus === 'approved') {
+          const vendorOid = (() => {
+            const value = String(service.vendorId ?? '');
+            return ObjectId.isValid(value) ? new ObjectId(value) : null;
+          })();
+
+          if (vendorOid) {
+            const vendor = await db.collection('user').findOne({ _id: vendorOid });
+
+            if (!premiumActive(vendor)) {
+              const activeCount = await countActiveServices(vendorOid, serviceId);
+
+              if (activeCount >= 3) {
+                return forbidden(
+                  res,
+                  'This vendor is on the Free plan and already has 3 active services.',
+                );
+              }
+            }
+          }
+        }
+
+        update.isActive = nextActive;
       }
 
       await servicesCollection.updateOne(

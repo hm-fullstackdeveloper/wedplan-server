@@ -7,14 +7,19 @@
  * MongoDB-র `session` collection-এ রাখে (`token`, `expiresAt`, `userId`),
  * আর ব্রাউজার cookie-তে সেই token পাঠায়।
  *
- * এই Express server ও ঠিক সেই MongoDB-ই ব্যবহার করে, তাই token টা
- * নিজে থেকে verify করতে পারে — কোনো নতুন secret ছাড়া, কোনো দ্বিতীয়
- * authentication system ছাড়া, আর কখনো client-কে নিজের role/id
- * বিশ্বাস করে না।
+ * এই Express server দুই ধাপে যাচাই করে:
+ *
+ *   1. Cookie-এর নিজের signature — Better Auth-এর নিজের নিয়মে
+ *      (`<token>.<HMAC-SHA256>`)। এর জন্য `BETTER_AUTH_SECRET` দুই
+ *      service-এ একই, কিন্তু এখান থেকে কোনো token/role তৈরি বা
+ *      স্বীকৃতি হয় না — শুধু Better Auth-এর লেখা মিলিয়ে দেখা হয়।
+ *   2. MongoDB-র `session` collection-এ token আছে কিনা (সত্যিকার
+ *      source of truth), তারপর expiry ও blocked-user check।
+ *
+ * কোনো নতুন authentication system নেই, আর client-কে নিজের role/id
+ * কখনোই বিশ্বাস করা হয় না।
  *
  * ইচ্ছাকৃতভাবে JWT ব্যবহার করা হয়নি:
- *   - Better Auth-এর `BETTER_AUTH_SECRET` দুই service-এ ভাগ করলে
- *     যেকোনো একটা compromised হলেই পুরো auth system forge করা যায়।
  *   - Session token DB-তে single source of truth, তাই logout/blocked
  *     সাথে সাথেই effective হয় (JWT revoke করা যায় না)।
  *   - Client-এর কোনো নিজে-তৈরি token বা role কখনোই গ্রহণ করা হয় না।
@@ -22,6 +27,8 @@
  * কোনো middleware ছিল না — session/role gate তিনটি route file-এ
  * পুনরাবৃত্তি না করে এখানে একবারে লেখা আছে।
  */
+
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 import { ObjectId } from 'mongodb';
 
@@ -74,27 +81,87 @@ export function parseCookies(header) {
 }
 
 /**
+ * Better Auth নিজে cookie-এর মান এভাবে sign করে
+ * (better-call `signCookieValue` → `makeSignature`):
+ *
+ *   <token>.<base64(HMAC-SHA256(BETTER_AUTH_SECRET, token))>
+ *
+ * ঠিক সেই algorithm দিয়ে এখানে আবার লেখা হয়ে যাচাই করা হয়। শুধু ভাগ
+ * করে token বের করে DB-তে খোঁজা — এটাই নয়; signature verify না হলে
+ * কোনো cookie গ্রহণই করা হয় না।
+ *
+ * তুলনা constant-time, তাই সময় মেপে signature মেলানো যায় না।
+ * `BETTER_AUTH_SECRET` সার্ভারে সেট না থাকলে fail closed: একবার warning
+ * দেখানো হয়, তারপর কোনো signed cookie-ই গ্রহণ করা হয় না (default deny)।
+ */
+let warnedMissingSecret = false;
+
+function verifyCookieSignature(token, signature) {
+  const secret = process.env.BETTER_AUTH_SECRET;
+
+  if (!secret) {
+    if (!warnedMissingSecret) {
+      warnedMissingSecret = true;
+      console.warn(
+        '[auth] BETTER_AUTH_SECRET is not set — rejecting every signed session cookie.',
+      );
+    }
+
+    return false;
+  }
+
+  const expected = createHmac('sha256', secret)
+    .update(token, 'utf8')
+    .digest('base64');
+
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signature, 'utf8');
+
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
  * Session token নেওয়া হয় cookie থেকে, না হলে `Authorization: Bearer`
  * header থেকে (server-to-server proxy-র জন্য)। Body-তে কখনো নয়।
+ *
+ * ফেরত: `{ token }` অথবা `{ status, message }` (401)।
  */
-function readSessionToken(req) {
+function readSessionCredential(req) {
   const cookies = parseCookies(req.headers?.cookie);
 
   for (const name of SESSION_COOKIE_NAMES) {
-    if (cookies[name]) {
-      // Better Auth cookie-এর মান `<token>.<signature>` — DB-তে শুধু token
-      // থাকে, তাই signature অংশ বাদ দিতে হয়। Bearer header-এ এটা প্রযোজ্য নয়।
-      return cookies[name].split('.')[0];
+    const value = cookies[name];
+
+    if (!value) {
+      continue;
     }
+
+    // Better Auth ঠিক দুই অংশে ভাগ করে। ভাগ একটাই বা একটাও না হলে cookie
+    // কখনোই valid হতে পারে না — সেটা unsigned/ভাঙা cookie।
+    const parts = value.split('.');
+
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return { status: 401, message: 'Your session cookie is not valid.' };
+    }
+
+    const [token, signature] = parts;
+
+    if (!verifyCookieSignature(token, signature)) {
+      return { status: 401, message: 'Your session cookie is not valid.' };
+    }
+
+    return { token };
   }
 
   const authorization = req.headers?.authorization;
 
+  // Bearer path-এ signature থাকে না — আগের মতোই শুধু token,
+  // তারপর নিচে DB-তে মেলানো হয়।
   if (typeof authorization === 'string' && /^Bearer\s+/i.test(authorization)) {
-    return authorization.replace(/^Bearer\s+/i, '').trim();
+    return { token: authorization.replace(/^Bearer\s+/i, '').trim() };
   }
 
-  return '';
+  return { status: 401, message: 'Authentication required.' };
 }
 
 /**
@@ -104,7 +171,13 @@ function readSessionToken(req) {
  * শুধু এখানেই identity নির্ধারিত হয় — `req.body` কোনোদিন পড়া হয় না।
  */
 export async function resolveSession(req) {
-  const token = readSessionToken(req);
+  const credential = readSessionCredential(req);
+
+  if (credential.status) {
+    return credential;
+  }
+
+  const token = credential.token;
 
   // Real Better Auth token ৩২ অক্ষরের random string। অসম্ভব দৈর্ঘ্য এড়াতে
   // ছোট একটা bound রাখা হয়েছে — ভুল token দিয়ে DB probe করা যাবে না।

@@ -1,7 +1,7 @@
 {
   "dependencies": {
     "axios": "^1.21.1",
-    "better-auth": "^1.7.27",
+    "better-auth": "^1.7.28",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",
@@ -14,9 +14,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-  "start": "node src/index.js",
-  "dev": "nodemon src/index.js"
-},
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",
